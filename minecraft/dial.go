@@ -333,19 +333,22 @@ func (d Dialer) DialContextNetwork(ctx context.Context, network Network, address
 		conn.identityData = identityData
 	}
 
-	readyForLogin, connected := make(chan struct{}), make(chan struct{})
+	readyForLogin, connected := make(chan struct{}, 1), make(chan struct{}, 1)
 	ctx, cancel := context.WithCancelCause(ctx)
 	go listenConn(conn, readyForLogin, connected, cancel)
 
 	conn.expect(packet.IDNetworkSettings, packet.IDPlayStatus)
 	if err := conn.WritePacket(&packet.RequestNetworkSettings{ClientProtocol: d.Protocol.ID()}); err != nil {
+		conn.closeTransport(err)
 		return nil, conn.wrap(fmt.Errorf("send request network settings: %w", err), "dial")
 	}
 	_ = conn.Flush()
 
 	select {
 	case <-ctx.Done():
-		return nil, conn.wrap(context.Cause(ctx), "dial")
+		cause := context.Cause(ctx)
+		conn.closeTransport(cause)
+		return nil, conn.wrap(cause, "dial")
 	case <-conn.ctx.Done():
 		return nil, conn.closeErr("dial")
 	case <-readyForLogin:
@@ -354,13 +357,16 @@ func (d Dialer) DialContextNetwork(ctx context.Context, network Network, address
 		// before PlayStatus(LoginSuccess).
 		conn.expect(packet.IDServerToClientHandshake, packet.IDPlayStatus, packet.IDResourcePacksInfo)
 		if err := conn.WritePacket(&packet.Login{ConnectionRequest: request, ClientProtocol: d.Protocol.ID()}); err != nil {
+			conn.closeTransport(err)
 			return nil, conn.wrap(fmt.Errorf("send login: %w", err), "dial")
 		}
 		_ = conn.Flush()
 
 		select {
 		case <-ctx.Done():
-			return nil, conn.wrap(context.Cause(ctx), "dial")
+			cause := context.Cause(ctx)
+			conn.closeTransport(cause)
+			return nil, conn.wrap(cause, "dial")
 		case <-conn.ctx.Done():
 			return nil, conn.closeErr("dial")
 		case <-connected:
@@ -429,13 +435,21 @@ func listenConn(conn *Conn, readyForLogin, connected chan struct{}, cancel conte
 			if !readyToLoginBefore && conn.readyToLogin {
 				// This is the signal that the connection is ready to login, so we put a value in the channel so that
 				// it may be detected.
-				readyForLogin <- struct{}{}
+				select {
+				case readyForLogin <- struct{}{}:
+				case <-conn.ctx.Done():
+					return net.ErrClosed
+				}
 			}
 			if !loggedInBefore && conn.loggedIn {
 				// This is the signal that the connection was considered logged in, so we put a value in the channel so
 				// that it may be detected.
 				cancelContext = false
-				connected <- struct{}{}
+				select {
+				case connected <- struct{}{}:
+				case <-conn.ctx.Done():
+					return net.ErrClosed
+				}
 			}
 			return nil
 		}); err != nil {

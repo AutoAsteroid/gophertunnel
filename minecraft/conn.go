@@ -673,7 +673,12 @@ func (conn *Conn) receive(data []byte) error {
 		if err != nil {
 			return err
 		}
-		_ = conn.close(conn.wrap(DisconnectError(pks[0].(*packet.Disconnect).Message), "receive"))
+		pk := pks[0].(*packet.Disconnect)
+		msg := pk.Message
+		if msg == "" && !pk.HideDisconnectionScreen {
+			msg = fmt.Sprintf("disconnected with reason %d", pk.Reason)
+		}
+		_ = conn.close(conn.wrap(DisconnectError(msg), "receive"))
 		return nil
 	}
 	if conn.loggedIn && !conn.waitingForSpawn.Load() {
